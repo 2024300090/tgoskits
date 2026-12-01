@@ -284,7 +284,7 @@ cv181x-sdhci = { version = "0.1", path = "drivers/blk/cv181x-sdhci", default-fea
 sdhci-host = { version = "0.5", path = "drivers/blk/sdhci-host", default-features = false }
 sdmmc-protocol = { version = "0.5", path = "drivers/blk/sdmmc-protocol", default-features = false }
 starfive-jh7110-dwmmc = { version = "0.1", path = "drivers/blk/starfive-jh7110-dwmmc", default-features = false }
-smoltcp = { version = "0.13.1", default-features = false }
+smoltcp = { version = "=0.13.1", default-features = false }
 starry-kernel = { version = "0.12", path = "os/StarryOS/kernel" }
 starry-signal = { version = "0.10", path = "os/StarryOS/signal" }
 starry-vm = { version = "0.6", path = "os/StarryOS/vm" }
@@ -364,3 +364,6 @@ x86 = "0.52"
 x2apic = "0.5.1"
 kmod-tools = "0.3"
 kprobe = "0.6"
+
+[patch.crates-io]
+smoltcp = { git = "https://github.com/MF-B/smoltcp.git", rev = "d02258d63bfc2a13da22d2bc3a6bc0d8de19ffb0" }
