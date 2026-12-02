@@ -27,7 +27,7 @@
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use core::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::atomic::{AtomicU8, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     task::Waker,
 };
 
@@ -48,7 +48,7 @@ use crate::{
     SOCKET_SET, SendFlags, SendOptions, Shutdown, SocketAddrEx, SocketDeferPollWake, SocketOps,
     addr::allocate_ephemeral_port,
     config::{DeviceBinding, InterfaceId},
-    consts::{UDP_RX_BUF_LEN, UDP_TX_BUF_LEN},
+    consts::{UDP_RCVBUF_MAX, UDP_RCVBUF_MIN, UDP_RX_BUF_LEN, UDP_TX_BUF_LEN},
     flush_egress,
     general::GeneralOptions,
     get_control, interface_by_id,
@@ -113,6 +113,10 @@ pub struct UdpSocket {
     /// Membership changes precede service/socket-set locks; the poller never
     /// takes this lock. Each entry owns one shared interface membership.
     multicast: Mutex<Ipv4MulticastState>,
+    /// 生效的接收容量（= 请求值 × 2，clamp 到 MIN/MAX），getsockopt 读它
+    rx_buf_size: AtomicUsize,
+    /// 缩容延迟到队列排空后再真正重建（保住已入队报文）
+    pending_resize: AtomicBool,
 }
 
 impl UdpSocket {
@@ -134,6 +138,8 @@ impl UdpSocket {
             tos_keys: RawSpinLock::new(Vec::new()),
             cork: Mutex::new(None),
             multicast: Mutex::new(Ipv4MulticastState::default()),
+            rx_buf_size: AtomicUsize::new(UDP_RX_BUF_LEN),
+            pending_resize: AtomicBool::new(false),
         }
     }
 
@@ -156,6 +162,29 @@ impl UdpSocket {
     /// Borrows the underlying smoltcp UDP socket by handle.
     fn with_smol_socket<R>(&self, f: impl FnOnce(&mut smol::Socket) -> R) -> R {
         SOCKET_SET.with_socket_mut::<smol::Socket, _, _>(self.handle, f)
+    }
+    
+    /// Rebuild the smoltcp socket with a new receive buffer size while
+    /// preserving bind and multicast settings.
+    fn rebuild_rx_buffer(&self, socket: &mut smol::Socket, new_len: usize) {
+        let endpoint = socket.endpoint();
+        let hop_limit = socket.hop_limit();
+        let mcast_hop = socket.multicast_hop_limit();
+        let mcast_loop = socket.multicast_loop();
+
+        *socket = smol::Socket::new(
+            smol::PacketBuffer::new(vec![PacketMetadata::EMPTY; 256], vec![0; new_len]),
+            smol::PacketBuffer::new(vec![PacketMetadata::EMPTY; 256], vec![0; UDP_TX_BUF_LEN]),
+        );
+
+        if endpoint.port != 0 {
+            let _ = socket.bind(endpoint);
+        }
+        if let Some(hl) = hop_limit {
+            socket.set_hop_limit(Some(hl));
+        }
+        socket.set_multicast_hop_limit(mcast_hop);
+        socket.set_multicast_loop(mcast_loop);
     }
 
     /// Returns the connected peer and cached source address.
@@ -352,7 +381,7 @@ impl Configurable for UdpSocket {
                 **size = UDP_TX_BUF_LEN;
             }
             O::ReceiveBuffer(size) => {
-                **size = UDP_RX_BUF_LEN;
+                **size = self.rx_buf_size.load(Ordering::Relaxed);
             }
             O::Ipv4MulticastInterface(interface) => {
                 **interface = self.multicast.lock().output;
@@ -400,6 +429,20 @@ impl Configurable for UdpSocket {
             }
             O::AddIpv4Membership(request) => self.add_ipv4_membership(*request)?,
             O::DropIpv4Membership(request) => self.drop_ipv4_membership(*request)?,
+            O::ReceiveBuffer(&size) => {
+                let effective = size
+                    .saturating_mul(2)
+                    .clamp(UDP_RCVBUF_MIN, UDP_RCVBUF_MAX);
+                let old = self.rx_buf_size.swap(effective, Ordering::Relaxed);
+                if effective > old {
+                    // 扩容：立即重建，使大档能排超过原 64 KiB 的数据
+                    self.with_smol_socket(|socket| self.rebuild_rx_buffer(socket, effective));
+                    self.pending_resize.store(false, Ordering::Relaxed);
+                } else if effective < old {
+                    // 缩容：延迟到旧队列排空后再重建，保住已入队报文
+                    self.pending_resize.store(true, Ordering::Relaxed);
+                }
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -663,6 +706,14 @@ impl SocketOps for UdpSocket {
 
         request_poll();
         self.with_smol_socket(|socket| {
+            if self.pending_resize.load(Ordering::Relaxed)
+                && socket.recv_queue() == 0
+                && !socket.can_recv()
+            {
+                let len = self.rx_buf_size.load(Ordering::Relaxed);
+                self.rebuild_rx_buffer(socket, len);
+                self.pending_resize.store(false, Ordering::Relaxed);
+            }
             if !socket.can_recv() {
                 // Linux dequeues datagrams before considering SHUT_RD. Its
                 // empty-queue EOF path is reached only by blocking receives;
@@ -898,4 +949,210 @@ fn max_payload_len(remote: IpAddress) -> usize {
         IpAddress::Ipv6(_) => u16::MAX as usize - 8,
     };
     protocol_limit.min(UDP_TX_BUF_LEN)
+}
+
+#[cfg(all(test, feature = "host-test"))]
+mod rcvbuf_tests {
+    use alloc::vec;
+    use smoltcp::{
+        iface::{Config, Interface, PollIngressSingleResult, PollResult},
+        phy::{Loopback, Medium},
+        time::Instant,
+        wire::{HardwareAddress, IpCidr, IpEndpoint, IpListenEndpoint, Ipv4Address},
+    };
+
+    use super::*;
+    use crate::consts::{UDP_RCVBUF_MAX, UDP_RCVBUF_MIN};
+
+    const LOCAL_IP: Ipv4Address = Ipv4Address::new(127, 0, 0, 1);
+    const PAYLOAD_LEN: usize = 1024;
+    const PACKET_COUNT: usize = 96; // 96 KiB > 64 KiB
+
+    /// Bind the underlying smoltcp socket directly.
+    /// UdpSocket::bind() calls get_control().local_binding_for(), which panics
+    /// because the host test never initializes the network service. TCP's
+    /// tests do the same: bind through with_smol_socket instead.
+    fn smol_bind(socket: &UdpSocket, port: u16) {
+        socket
+            .with_smol_socket(|s| s.bind(IpListenEndpoint { addr: Some(LOCAL_IP.into()), port }))
+            .unwrap();
+    }
+
+    fn set_rcvbuf(socket: &UdpSocket, request: usize) {
+        // SetSocketOption variants borrow their value (&usize).
+        socket
+            .set_option(SetSocketOption::ReceiveBuffer(&request))
+            .unwrap();
+    }
+
+    fn get_rcvbuf(socket: &UdpSocket) -> usize {
+        let mut value = 0usize;
+        socket
+            .get_option(GetSocketOption::ReceiveBuffer(&mut value))
+            .unwrap();
+        value
+    }
+
+    fn make_interface() -> (Loopback, Interface) {
+        let mut device = Loopback::new(Medium::Ip);
+        let now = Instant::from_millis(0);
+        let mut interface = Interface::new(Config::new(HardwareAddress::Ip), &mut device, now);
+        interface
+            .update_ip_addrs(|addrs| addrs.push(IpCidr::new(LOCAL_IP.into(), 8)).unwrap());
+        (device, interface)
+    }
+
+    /// Drive the global socket set over loopback until idle.
+    /// NOTE: this smoltcp fork's Interface has NO lifetime/generic parameters.
+    fn poll_udp(interface: &mut Interface, device: &mut Loopback, now: Instant) {
+        let mut sockets = SOCKET_SET.inner.lock();
+        for _ in 0..256 {
+            let ingress = interface.poll_ingress_single(now, device, &mut sockets);
+            let egress = interface.poll_egress(now, device, &mut sockets);
+            if ingress == PollIngressSingleResult::None && egress == PollResult::None {
+                return;
+            }
+        }
+    }
+
+    /// Send the whole numbered burst to one port, flushing TX after each datagram.
+    /// (TX buffer is only 64 KiB, so we must poll between sends. Polling queues
+    /// packets into the peer's RX buffer but is NOT reading, so the
+    /// "read only after sending finishes" requirement still holds.)
+    fn send_burst(sender: &UdpSocket, interface: &mut Interface, device: &mut Loopback, port: u16) {
+        let now = Instant::from_millis(0);
+        for seq in 0..PACKET_COUNT {
+            let mut payload = vec![0u8; PAYLOAD_LEN];
+            payload[..2].copy_from_slice(&(seq as u16).to_be_bytes());
+            let remote = IpEndpoint::new(LOCAL_IP.into(), port);
+            sender
+                .with_smol_socket(|s| s.send_slice(&payload, remote).unwrap());
+            poll_udp(interface, device, now);
+        }
+    }
+
+    fn drain(socket: &UdpSocket) -> (usize, usize) {
+        let mut packets = 0usize;
+        let mut bytes = 0usize;
+        let mut buf = [0u8; PAYLOAD_LEN];
+        loop {
+            match socket.try_recv(&mut buf[..], &mut RecvOptions::default()) {
+                Ok(n) => {
+                    packets += 1;
+                    bytes += n;
+                }
+                Err(_) => break,
+            }
+        }
+        (packets, bytes)
+    }
+
+    /// 场景 1：两个 socket 独立 8 KiB / 128 KiB，读回遵循 Linux 翻倍规则。
+    #[test]
+    fn rcvbuf_is_per_socket_and_matches_linux_doubling() {
+        let small = UdpSocket::new();
+        let large = UdpSocket::new();
+
+        set_rcvbuf(&small, 8192);
+        set_rcvbuf(&large, 131072);
+        assert_eq!(get_rcvbuf(&small), 16384);
+        assert_eq!(get_rcvbuf(&large), 262144);
+
+        // Changing one must not affect the other.
+        set_rcvbuf(&small, 4096);
+        assert_eq!(get_rcvbuf(&small), 8192);
+        assert_eq!(get_rcvbuf(&large), 262144);
+
+        // Clamp to the Linux lower/upper bounds.
+        set_rcvbuf(&small, 1);
+        assert_eq!(get_rcvbuf(&small), UDP_RCVBUF_MIN);
+        set_rcvbuf(&large, UDP_RCVBUF_MAX);
+        assert_eq!(get_rcvbuf(&large), UDP_RCVBUF_MAX);
+    }
+
+    /// 场景 2：两个接收端 · 同一批带序号报文 · 发送结束后才开始读 · 大档排队超过 64 KiB。
+    #[test]
+    fn large_rcvbuf_queues_more_than_64k_payload() {
+        const PORT_SRC: u16 = 45100;
+        const PORT_SMALL: u16 = 45101;
+        const PORT_LARGE: u16 = 45102;
+
+        let sender = UdpSocket::new();
+        let small = UdpSocket::new();
+        let large = UdpSocket::new();
+        set_rcvbuf(&small, 8192);
+        set_rcvbuf(&large, 131072);
+
+        // Physical smoltcp RX buffer really grew (not just a stored number).
+        let large_cap = large.with_smol_socket(|s| s.payload_recv_capacity());
+        assert!(large_cap > 64 * 1024, "large RX capacity should exceed 64 KiB, got {large_cap}");
+
+        let (mut device, mut interface) = make_interface();
+        smol_bind(&sender, PORT_SRC);
+        smol_bind(&small, PORT_SMALL);
+        smol_bind(&large, PORT_LARGE);
+
+        // Send the ENTIRE burst to both receivers, then read.
+        send_burst(&sender, &mut interface, &mut device, PORT_SMALL);
+        send_burst(&sender, &mut interface, &mut device, PORT_LARGE);
+
+        let queued = large.with_smol_socket(|s| s.recv_queue());
+        assert!(queued > 64 * 1024, "queued payload should exceed 64 KiB, got {queued}");
+
+        let (small_pkts, _small_bytes) = drain(&small);
+        let (large_pkts, large_bytes) = drain(&large);
+        assert!(large_pkts > small_pkts, "large {large_pkts} should exceed small {small_pkts}");
+        assert!(large_bytes > 64 * 1024, "large bytes should exceed 64 KiB, got {large_bytes}");
+    }
+
+    /// 场景 3：大档排队后缩到小档 · 旧报文原序原内容 · 排空后小档生效。
+    #[test]
+    fn shrink_preserves_queued_datagrams_then_applies_small_limit() {
+        const PORT_SRC: u16 = 45104;
+        const PORT: u16 = 45103;
+
+        let sender = UdpSocket::new();
+        let socket = UdpSocket::new();
+        set_rcvbuf(&socket, 131072);
+        smol_bind(&socket, PORT);
+
+        let (mut device, mut interface) = make_interface();
+        smol_bind(&sender, PORT_SRC);
+
+        // Queue a full burst while the socket is still large.
+        send_burst(&sender, &mut interface, &mut device, PORT);
+        let queued_before = socket.with_smol_socket(|s| s.recv_queue());
+        assert!(queued_before > 64 * 1024, "got {queued_before}");
+
+        // Shrink while data is queued: pending_resize must defer the rebuild.
+        set_rcvbuf(&socket, 8192);
+        assert_eq!(get_rcvbuf(&socket), 16384);
+        assert!(socket.pending_resize.load(Ordering::Relaxed));
+        let cap_during = socket.with_smol_socket(|s| s.payload_recv_capacity());
+        assert!(cap_during > 64 * 1024, "old buffer must stay until drained, got {cap_during}");
+
+        // Drain queued data: every datagram keeps original order and content.
+        let mut drained = 0usize;
+        let mut buf = [0u8; PAYLOAD_LEN];
+        loop {
+            let n = match socket.try_recv(&mut buf[..], &mut RecvOptions::default()) {
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            let seq = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+            assert_eq!(seq, drained, "datagram {drained} changed order or content");
+            assert_eq!(n, PAYLOAD_LEN);
+            drained += 1;
+        }
+        assert!(drained > 0);
+        assert!(!socket.pending_resize.load(Ordering::Relaxed), "resize must apply after drain");
+        let cap_after = socket.with_smol_socket(|s| s.payload_recv_capacity());
+        assert!(cap_after <= 16 * 1024, "small buffer should now be active, got {cap_after}");
+
+        // Re-send the same burst: the small buffer must now bound the queue.
+        send_burst(&sender, &mut interface, &mut device, PORT);
+        let queued_after = socket.with_smol_socket(|s| s.recv_queue());
+        assert!(queued_after <= 16 * 1024, "small buffer must bound requeue, got {queued_after}");
+        assert!(queued_after < queued_before);
+    }
 }

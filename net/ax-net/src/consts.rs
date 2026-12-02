@@ -17,6 +17,8 @@ pub const STANDARD_MTU: usize = 1500;
 
 pub const TCP_RX_BUF_LEN: usize = 256 * 1024;
 pub const TCP_TX_BUF_LEN: usize = 256 * 1024;
+pub const UDP_RCVBUF_MIN: usize = 2048;             // Linux SOCK_MIN_RCVBUF
+pub const UDP_RCVBUF_MAX: usize = 4 * 1024 * 1024;  // 对齐实测 rmem_max=4194304
 pub const UDP_RX_BUF_LEN: usize = 64 * 1024;
 pub const UDP_TX_BUF_LEN: usize = 64 * 1024;
 pub const RAW_RX_BUF_LEN: usize = 64 * 1024;

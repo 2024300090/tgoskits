@@ -277,9 +277,6 @@ impl Configurable for GeneralOptions {
                 self.recv_timeout_nanos
                     .store(timeout.as_nanos() as u64, Ordering::Relaxed);
             }
-            O::SendBuffer(_) | O::ReceiveBuffer(_) => {
-                // TODO(mivik): implement buffer size options
-            }
             O::BindToDevice(interface_id) => {
                 if let Some(id) = *interface_id
                     && interface_by_id(id).is_none()
